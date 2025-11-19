@@ -1,0 +1,32 @@
+#
+# Copyright (C) 2016+ AzerothCore <www.azerothcore.org>, released under GNU AGPL v3 license: https://github.com/azerothcore/azerothcore-wotlk/blob/master/LICENSE-AGPL3
+#
+
+[worldserver]
+
+###################################################################################################
+# Crafting Cast Time Module
+###################################################################################################
+
+# Enable or disable the crafting cast time modifier.
+# 1 - Enabled
+# 0 - Disabled
+#
+# Default: 1
+
+CraftingCastTime.Enable = 1
+
+# Global multiplier applied to the cast time of crafting spells that:
+#   - Create items (SPELL_EFFECT_TRADE_SKILL, SPELL_EFFECT_CREATE_ITEM, SPELL_EFFECT_CREATE_ITEM_2)
+#   - Have reagent1 (Reagent[0] in Spell.dbc) > 0
+#
+# Example values:
+#   1.0  - no change
+#   0.5  - half the normal cast time
+#   0.25 - 25% of normal cast time (4x faster)
+#
+# Values <= 0 are clamped to a small positive minimum (0.01).
+#
+# Default: 0.25
+
+CraftingCastTime.Multiplier = 0.25
