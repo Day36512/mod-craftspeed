@@ -1,94 +1,156 @@
-#include "ScriptMgr.h"
-#include "Player.h"
-#include "SpellInfo.h"
-#include "Spell.h"
-#include "Config.h"
-#include "Log.h"
-
 /*
- * Module: Craft Speed Modifier
+ * AzerothCore module: mod_crafting_casttime
  *
- * Accelerates any crafting spell (SPELL_EFFECT_CREATE_ITEM) if reagent1 > 0.
+ * Description:
+ *   Globally modifies the cast time of crafting spells (those that create items
+ *   or enchant items and have reagent1 > 0) by a configurable multiplier.
  *
- * Controlled by:
- *   CraftSpeed.Multiplier (float) default = 0.50
- *
- * Example:
- *   CraftSpeed.Multiplier = 0.25 → Cast time becomes 25% of normal.
+ *   CraftingCastTime.Enable      (bool)   - enable/disable the module
+ *   CraftingCastTime.Multiplier  (float)  - cast time multiplier (0.25 = 25% of normal)
  */
 
-class CraftSpeed_PlayerScript : public PlayerScript
+#include "Config.h"
+#include "DBCStructure.h"
+#include "Log.h"
+#include "ScriptMgr.h"
+#include "SpellInfo.h"
+#include "SpellMgr.h"
+#include "World.h"
+
+namespace
 {
-public:
-    CraftSpeed_PlayerScript() : PlayerScript("CraftSpeed_PlayerScript")
+    static constexpr bool  DEFAULT_ENABLE = true;
+    static constexpr float DEFAULT_MULTIPLIER = 0.25f;
+    static constexpr float MIN_MULTIPLIER = 0.01f;
+
+    // Determine if a spell is a "crafting" spell for our purposes:
+    //  - consumes reagent1 (Reagent[0] > 0)
+    //  - AND has at least one effect that either creates or enchants an item
+    bool IsCraftingSpell(SpellInfo const* spellInfo)
     {
-        _multiplier = sConfigMgr->GetFloatDefault("CraftSpeed.Multiplier", 0.50f);
+        if (!spellInfo)
+            return false;
 
-        LOG_INFO("module", "[CraftSpeed] Loaded. Multiplier: {}", _multiplier);
-    }
+        // Only spells that actually consume at least one reagent slot 1
+        if (spellInfo->Reagent[0] <= 0)
+            return false;
 
-    void OnBeforeCast(Player* player, Spell* spell, bool /*skipCheck*/) override
-    {
-        if (!player || !spell)
-            return;
+        bool isRelevant = false;
 
-        SpellInfo const* info = spell->m_spellInfo;
-        if (!info)
-            return;
-
-        // Only spells with a cast time
-        if (info->CalcCastTime() <= 0)
-            return;
-
-        // Must have reagent1 > 0
-        if (info->Reagent[0] <= 0)
-            return;
-
-        // Must have a CREATE_ITEM effect
-        bool createsItem = false;
         for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
         {
-            if (info->Effects[i].Effect == SPELL_EFFECT_CREATE_ITEM)
+            SpellEffectInfo const& effect = spellInfo->Effects[i];
+
+            switch (effect.Effect)
             {
-                createsItem = true;
+                // Classic crafting / trade skill
+            case SPELL_EFFECT_TRADE_SKILL:
+            case SPELL_EFFECT_CREATE_ITEM:
+            case SPELL_EFFECT_CREATE_ITEM_2:
+                isRelevant = true;
+                break;
+
+                // Enchanting
+            case SPELL_EFFECT_ENCHANT_ITEM:
+            case SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY:
+                isRelevant = true;
+                break;
+
+            default:
                 break;
             }
+
+            if (isRelevant)
+                break;
         }
 
-        if (!createsItem)
-            return;
-
-        // Apply cast time multiplier
-        int32 origCast = spell->GetCastTime();
-        int32 newCast = int32(float(origCast) * _multiplier);
-
-        if (newCast < 0)
-            newCast = 0;
-
-        spell->SetCastTime(newCast);
+        return isRelevant;
     }
 
-private:
-    float _multiplier;
-};
-
-class CraftSpeed_Module final : public WorldScript
-{
-public:
-    CraftSpeed_Module() : WorldScript("CraftSpeed_Module") {}
-
-    void OnBeforeConfigLoad(bool reload) override
+    class CraftingCastTimeWorldScript : public WorldScript
     {
-        if (!reload)
+    public:
+        CraftingCastTimeWorldScript()
+            : WorldScript("CraftingCastTimeWorldScript")
         {
-            LOG_INFO("module", "[CraftSpeed] Config options:");
-            LOG_INFO("module", "  CraftSpeed.Multiplier = float (default 0.50)");
         }
-    }
-};
+
+        void OnAfterConfigLoad(bool /*reload*/) override
+        {
+            bool enable = sConfigMgr->GetOption<bool>("CraftingCastTime.Enable", DEFAULT_ENABLE);
+            float multiplier = sConfigMgr->GetOption<float>("CraftingCastTime.Multiplier", DEFAULT_MULTIPLIER);
+
+            if (multiplier <= 0.0f)
+                multiplier = MIN_MULTIPLIER;
+
+            LOG_INFO("module",
+                "mod_crafting_casttime: config loaded: Enable = {}, Multiplier = {:.3f}",
+                enable ? "true" : "false", multiplier);
+        }
+
+        void OnStartup() override
+        {
+            bool enable = sConfigMgr->GetOption<bool>("CraftingCastTime.Enable", DEFAULT_ENABLE);
+            if (!enable)
+            {
+                LOG_INFO("module", "mod_crafting_casttime: disabled by config, skipping spell modification.");
+                return;
+            }
+
+            float multiplier = sConfigMgr->GetOption<float>("CraftingCastTime.Multiplier", DEFAULT_MULTIPLIER);
+            if (multiplier <= 0.0f)
+                multiplier = MIN_MULTIPLIER;
+
+            uint32 totalSpells = 0;
+            uint32 modifiedSpells = 0;
+
+            uint32 const spellStoreSize = sSpellMgr->GetSpellInfoStoreSize();
+
+            for (uint32 spellId = 1; spellId < spellStoreSize; ++spellId)
+            {
+                SpellInfo const* spellInfoConst = sSpellMgr->GetSpellInfo(spellId);
+                if (!spellInfoConst)
+                    continue;
+
+                ++totalSpells;
+
+                if (!IsCraftingSpell(spellInfoConst))
+                    continue;
+
+                SpellInfo* spellInfo = const_cast<SpellInfo*>(spellInfoConst);
+
+                if (!spellInfo->CastTimeEntry)
+                    continue;
+
+                uint32 baseCastTime = spellInfo->CalcCastTime();
+                if (baseCastTime == 0)
+                    continue;
+
+                uint32 newCastTime = static_cast<uint32>(float(baseCastTime) * multiplier);
+                if (newCastTime > baseCastTime && multiplier < 1.0f)
+                    newCastTime = baseCastTime;
+
+                // 0 is allowed (instant cast)
+                // If you want to keep a minimum cast time (e.g. 500ms), clamp here.
+                // if (newCastTime < 500u) newCastTime = 500u;
+
+                SpellCastTimesEntry const* originalEntry = spellInfo->CastTimeEntry;
+                SpellCastTimesEntry* clonedEntry = new SpellCastTimesEntry(*originalEntry);
+                clonedEntry->CastTime = newCastTime;
+
+                spellInfo->CastTimeEntry = clonedEntry;
+
+                ++modifiedSpells;
+            }
+
+            LOG_INFO("module",
+                "mod_crafting_casttime: processed {} spells, modified {} crafting/enchanting spells with multiplier {:.3f}",
+                totalSpells, modifiedSpells, multiplier);
+        }
+    };
+}
 
 void AddCraftSpeedScripts()
 {
-    new CraftSpeed_PlayerScript();
-    new CraftSpeed_Module();
+    new CraftingCastTimeWorldScript();
 }
